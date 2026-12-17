@@ -1,7 +1,5 @@
 import os
-import json
-import sqlite3
-import logging
+import asyncio
 
 from telegram import Update
 from telegram.ext import (
@@ -12,226 +10,127 @@ from telegram.ext import (
     ContextTypes
 )
 
-from groq import AsyncGroq
+from groq import Groq
 
-# =========================
-# CONFIG
-# =========================
+from memory import (
+    load_histories,
+    get_history,
+    update_history,
+    clear_history
+)
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 
-MODEL = "openai/gpt-oss-20b"
-MAX_HISTORY = 20
+MODEL = "llama-3.3-70b-versatile"
 
-DB_DIR = os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "/data")
-DB_PATH = os.path.join(DB_DIR, "minbot.db")
+SYSTEM_PROMPT = (
+    "Bạn là trợ lý AI thân thiện, thông minh. "
+    "Giao tiếp tự nhiên bằng tiếng Việt. "
+    "Hãy ghi nhớ ngữ cảnh hội thoại và trả lời chính xác."
+)
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+client = Groq(api_key=GROQ_API_KEY)
 
-if not TELEGRAM_TOKEN:
-    raise ValueError("Missing TELEGRAM_TOKEN")
+# Nạp bộ nhớ từ Railway Volume
+user_histories = load_histories()
 
-if not GROQ_API_KEY:
-    raise ValueError("Missing GROQ_API_KEY")
-
-client = AsyncGroq(api_key=GROQ_API_KEY)
-
-
-# =========================
-# DATABASE
-# =========================
-
-def init_database():
-
-    os.makedirs(DB_DIR, exist_ok=True)
-
-    with sqlite3.connect(DB_PATH) as conn:
-
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS conversations (
-                user_id INTEGER PRIMARY KEY,
-                history TEXT NOT NULL
-            )
-        """)
-
-        conn.commit()
-
-
-def load_history(user_id):
-
-    with sqlite3.connect(DB_PATH) as conn:
-
-        row = conn.execute(
-            "SELECT history FROM conversations WHERE user_id = ?",
-            (user_id,)
-        ).fetchone()
-
-        if row:
-            return json.loads(row[0])
-
-        return []
-
-
-def save_history(user_id, history):
-
-    with sqlite3.connect(DB_PATH) as conn:
-
-        conn.execute("""
-            INSERT INTO conversations (user_id, history)
-            VALUES (?, ?)
-            ON CONFLICT(user_id)
-            DO UPDATE SET history = excluded.history
-        """, (
-            user_id,
-            json.dumps(history, ensure_ascii=False)
-        ))
-
-        conn.commit()
-
-
-def delete_history(user_id):
-
-    with sqlite3.connect(DB_PATH) as conn:
-
-        conn.execute(
-            "DELETE FROM conversations WHERE user_id = ?",
-            (user_id,)
-        )
-
-        conn.commit()
-
-
-# =========================
-# COMMANDS
-# =========================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
     await update.message.reply_text(
-        "Xin chào! Mình là Minbot AI.\n\n"
-        "Mình có bộ nhớ hội thoại dài hạn.\n"
-        "Bạn có thể trò chuyện với mình bất cứ lúc nào.\n\n"
-        "/clear - Xóa bộ nhớ\n"
-        "/help - Hướng dẫn"
+        "Xin chào! Mình là trợ lý AI của bạn.\n"
+        "Mình có thể ghi nhớ lịch sử trò chuyện.\n\n"
+        "/clear - Xóa bộ nhớ hội thoại\n"
+        "/help - Hướng dẫn sử dụng"
     )
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
     await update.message.reply_text(
-        "HƯỚNG DẪN MINBOT\n\n"
-        "• Nhắn tin để trò chuyện với AI\n"
-        "• /clear: Xóa bộ nhớ hội thoại\n"
-        "• /help: Xem hướng dẫn\n\n"
-        "Minbot lưu tối đa 10 lượt hỏi đáp gần nhất."
+        "HƯỚNG DẪN BOT AI\n\n"
+        "Nhắn tin bình thường để trò chuyện.\n"
+        "/clear - Xóa lịch sử trò chuyện.\n"
+        "/help - Xem hướng dẫn."
     )
 
 
 async def clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
     user_id = update.effective_user.id
-    delete_history(user_id)
+
+    clear_history(user_histories, user_id)
 
     await update.message.reply_text(
-        "Đã xóa toàn bộ lịch sử hội thoại của bạn!"
+        "Đã xóa bộ nhớ hội thoại của bạn."
     )
 
 
-# =========================
-# AI CHAT
-# =========================
+async def ask_ai(messages):
+    def request():
+        return client.chat.completions.create(
+            model=MODEL,
+            messages=messages,
+            temperature=0.7,
+            max_tokens=1024,
+        )
+
+    return await asyncio.to_thread(request)
+
 
 async def handle_message(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE
 ):
-
     user_id = update.effective_user.id
     user_message = update.message.text
 
-    history = load_history(user_id)
-
-    history.append({
-        "role": "user",
-        "content": user_message
-    })
-
-    history = history[-MAX_HISTORY:]
-
-    save_history(user_id, history)
-
     try:
+        history = get_history(user_histories, user_id)
 
-        response = await client.chat.completions.create(
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            *history,
+            {"role": "user", "content": user_message}
+        ]
 
-            model=MODEL,
+        response = await ask_ai(messages)
 
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "Bạn là Minbot, trợ lý AI thân thiện. "
-                        "Luôn nói tiếng Việt tự nhiên. "
-                        "Hãy sử dụng lịch sử hội thoại để "
-                        "duy trì ngữ cảnh trò chuyện."
-                    )
-                },
-                *history
-            ],
+        bot_reply = response.choices[0].message.content
 
-            temperature=0.7,
-            max_tokens=1024
+        if not bot_reply:
+            raise ValueError("AI không trả về nội dung.")
+
+        update_history(
+            user_histories,
+            user_id,
+            "user",
+            user_message
         )
 
-        reply = response.choices[0].message.content
+        update_history(
+            user_histories,
+            user_id,
+            "assistant",
+            bot_reply
+        )
 
-        if not reply:
-            reply = "Mình chưa tạo được câu trả lời."
+        await update.message.reply_text(bot_reply)
 
-        history.append({
-            "role": "assistant",
-            "content": reply
-        })
-
-        history = history[-MAX_HISTORY:]
-
-        save_history(user_id, history)
-
-        await update.message.reply_text(reply)
-
-    except Exception:
-
-        logger.exception("Groq API error")
-
-        # Khôi phục lịch sử trước tin nhắn lỗi
-        history = load_history(user_id)
-
-        if history and history[-1]["role"] == "user":
-            history.pop()
-
-        save_history(user_id, history)
+    except Exception as e:
+        print(f"Bot error: {e}")
 
         await update.message.reply_text(
-            "Minbot đang gặp lỗi kết nối AI. "
-            "Bạn thử lại sau nhé."
+            "Xin lỗi, hiện tại mình gặp sự cố. "
+        "Bạn thử lại sau nhé!"
         )
 
 
-# =========================
-# MAIN
-# =========================
-
 def main():
+    if not TELEGRAM_TOKEN or not GROQ_API_KEY:
+        raise RuntimeError(
+            "Thiếu TELEGRAM_TOKEN hoặc GROQ_API_KEY."
+        )
 
-    init_database()
-
-    app = (
-        Application.builder()
-        .token(TELEGRAM_TOKEN)
-        .build()
-    )
+    app = Application.builder().token(TELEGRAM_TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
@@ -244,7 +143,7 @@ def main():
         )
     )
 
-    print("MINBOT AI WITH LONG-TERM STORAGE STARTED")
+    print("Bot AI đang chạy...")
 
     app.run_polling()
 
