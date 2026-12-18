@@ -78,6 +78,7 @@ SENSITIVE = re.compile(
     re.IGNORECASE
 )
 
+logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
